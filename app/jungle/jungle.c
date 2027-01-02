@@ -185,6 +185,37 @@ static int16_t hit_mem[1024] PLAT_POOL;
 static volatile uint8_t ctl_mute, ctl_solo, ctl_mash, ctl_trip;
 static volatile uint8_t ctl_hp, ctl_lvl_break = 100, ctl_lvl_candy = 100;
 static uint8_t hp_now;
+static uint32_t jungle_log_tick;
+/* FREEZE plays back what was played: every hit of the last two bars, and the held keys, by position */
+enum { LOG_SLOTS = 96, LOG_DEEP = 4 };
+struct played { uint8_t type, off, slice, set, stretch, kind, ckind, hot; int8_t pitch; int16_t where; uint16_t gate;
+                int32_t level, tone; const uint8_t *data; uint32_t frames; };
+static struct played played[LOG_SLOTS][LOG_DEEP] PLAT_POOL;
+static uint8_t played_n[LOG_SLOTS], played_keys[LOG_SLOTS];      /* 1 mute, 2 dub, 4.. the instant effects */
+static struct played *last_played;
+static volatile uint8_t ctl_loop, ctl_fill;
+static uint8_t loop_on, fill_now, fill_kind, loop_instant;
+static uint32_t fill_t;
+
+static struct played *log_new(void)
+{
+    unsigned s = jungle_log_tick / 16U;
+    if (loop_on || s >= LOG_SLOTS || played_n[s] >= LOG_DEEP) return 0;
+    struct played *e = &played[s][played_n[s]++];
+    e->off = (uint8_t)(jungle_log_tick % 16U);
+    return e;
+}
+/* DRUMS (the SEQ page): one of Jungle, DnB or UKG in one of 8 patterns, and MAGIC beside it */
+static volatile uint8_t ctl_style, ctl_pattern, ctl_magic, ctl_lvl_magic = 100;
+static uint8_t drum_style, drum_pattern, into_snare;
+static int32_t magic_l[64], magic_r[64];
+static uint32_t dk_phase, dk_inc, ds_phase, hat_noise = 7777;
+static int32_t dk_env, ds_env, hat_env, hat_last, hat_hp;
+static uint8_t hat_shift = 8;
+static struct { uint32_t phase, mod, inc, minc; int32_t env, index; uint8_t shift; } mg[2];
+static uint16_t magic_rhythm;
+static uint8_t magic_bar, magic_note[4], magic_next, magic_decay, magic_ratio;
+static int32_t magic_index, magic_pan, magic_drift;
 static uint32_t hp_from;
 static int32_t hp_a, hp_to, hp_state[3][2];
 static uint8_t odd_at;
@@ -459,7 +490,12 @@ void jungle_kick(unsigned amount) { ctl_kick = clamp127(amount); }
 void jungle_kick_volume(unsigned amount) { ctl_kick_vol = clamp127(amount); }
 void jungle_limiter(unsigned amount) { ctl_limit = (int32_t)clamp127(amount); }
 void jungle_transients(unsigned amount) { ctl_trans = (int32_t)clamp127(amount); }
-void jungle_candy_bank_clear(void) { bank_n = 0; }
+void jungle_candy_bank_clear(void)
+{
+    bank_n = 0;
+    for (unsigned i = 0; i < LOG_SLOTS; ++i) played_n[i] = 0;   /* (a break's memory may be going) */
+    last_played = 0;
+}
 void jungle_candy_bank_add(const uint8_t *data, unsigned frames, const uint8_t *shots)
 {
     unsigned n = bank_n;
@@ -571,7 +607,16 @@ void jungle_roll_off(void) { ctl_roll = 0; }
 void jungle_break_mute(int on) { ctl_mute = on != 0; }
 void jungle_candy_solo(int on) { ctl_solo = on != 0; }
 void jungle_mash(int on) { ctl_mash = on != 0; }
-void jungle_riser(int on) { ctl_hp = on != 0; }
+void jungle_fill(int on) { ctl_fill = on != 0; }
+void jungle_loop(int on) { ctl_loop = on != 0; }
+unsigned jungle_loop_instant(void) { return loop_instant; }
+void jungle_drums(unsigned style, unsigned pattern, unsigned magic)
+{
+    ctl_style = (uint8_t)style;
+    ctl_pattern = (uint8_t)(pattern > 8U ? 8U : pattern);
+    ctl_magic = clamp127(magic);
+}
+void jungle_magic_level(unsigned v) { ctl_lvl_magic = clamp127(v); }
 void jungle_levels(unsigned brk, unsigned candy) { ctl_lvl_break = clamp127(brk); ctl_lvl_candy = clamp127(candy); }
 int jungle_candy_active(void) { return candy_left > 0; }
 uint32_t jungle_candy_steps(void) { return view_candy; }
@@ -691,10 +736,11 @@ static JUNGLE_AUDIO_CODE unsigned pitch_gate(int pitch, unsigned stretch, unsign
     return pitch > 0 && !stretch ? ticks : 0U;
 }
 
-static struct voice candy_voices[2];
+static struct voice candy_voices[2], snare_voices[2];
 static JUNGLE_AUDIO_CODE int32_t render_voice(struct voice *v);
 static JUNGLE_AUDIO_CODE void trigger(unsigned slice, int pitch, int32_t gain, unsigned gate, int32_t tone, unsigned stretch)
 {
+    const int asked = pitch;                    /* (before the panel's pitch, for FREEZE) */
     pitch += (instant & JUNGLE_FX_OCTAVE) ? -12 : ctl_transpose;
     if (pitch < -24) pitch = -24;
     if (pitch > 24) pitch = 24;
@@ -707,16 +753,22 @@ static JUNGLE_AUDIO_CODE void trigger(unsigned slice, int pitch, int32_t gain, u
     uint32_t from_slice = other ? candy_frames / JUNGLE_SLICES : blk_slice;
     uint32_t tempo = ctl_speed; /* Q24 */
     /* Two voices: the new one fades in while the old one fades out. */
-    struct voice *set = to_candy ? candy_voices : voices;
+    struct voice *set = into_snare ? snare_voices : to_candy ? candy_voices : voices;
     struct voice *v = !set[0].active ? &set[0] : !set[1].active ? &set[1] :
                       set[0].env <= set[1].env ? &set[0] : &set[1];
     for (unsigned i = 0; i < 2; ++i) {
         if (set[i].active) set[i].releasing = 1;
-        if (candy_voices[i].active) candy_voices[i].releasing = 1;   /* the break coming back ends the burst */
+        if (!into_snare && candy_voices[i].active) candy_voices[i].releasing = 1;   /* the break coming back ends the burst */
     }
     uint32_t pitched = umul_shr(tempo, pitch_q16[pitch + 24], 16);
     v->rate = stretch ? umul_shr(pitched, ctl_stretch_ratio, 16) : pitched;
     v->grain_rate = stretch ? pitched : 0U;
+    if (!into_snare && (last_played = log_new()) != 0) {
+        struct played *e = last_played;
+        e->type = 0, e->slice = (uint8_t)slice, e->set = (uint8_t)to_candy, e->stretch = (uint8_t)stretch;
+        e->pitch = (int8_t)asked, e->gate = (uint16_t)gate, e->level = gain, e->tone = tone;
+        e->data = from, e->frames = from_frames, e->kind = 0;
+    }
     if (!stretch && ctl_time < 0 && !to_candy) {     /* half time: drawn out to fill its step, at pitch */
         v->rate = pitched >> 1;
         v->grain_rate = pitched;
@@ -791,7 +843,7 @@ static JUNGLE_AUDIO_CODE void fire_roll(void)
 /* A three-band up-and-down compressor after the manner of OTT, leaning to a U: low and top forward, the
  * middle back. The bands add back to the input exactly when left alone. */
 struct ott { int32_t l1, l2, h1, h2, env[3], gain[3], to[3], peak; uint32_t n; };
-static struct ott ott_break, ott_candy;
+static struct ott ott_break, ott_candy, ott_magic;
 /* Q12 gains of low, middle and top */
 static const int32_t tilt_break[3] = {6200, 3900, 7000}, tilt_candy[3] = {7200, 2600, 10500};
 static inline int32_t ott_run(struct ott *o, int32_t x, int32_t amount, const int32_t *tilt)
@@ -985,6 +1037,7 @@ static JUNGLE_AUDIO_CODE void spark_render(int32_t *l, int32_t *r)
     ++spark_at;
 }
 
+static JUNGLE_AUDIO_CODE void candy_note(void);
 static JUNGLE_AUDIO_CODE void candy_fire(void)
 {
     if (candy_sparkle && !(candy_at % 24U) && rnd() < (candy_kind == CANDY_SPARKLE ? 40000U : 12000U)) sparkle();
@@ -1079,10 +1132,18 @@ static JUNGLE_AUDIO_CODE void candy_fire(void)
             v->rate = hit_kind == HIT_DIVE ? v->rate * 5U : v->rate / 4U;
         }
     }
+    candy_note();
 }
 
 /* One sample of candy: levelled, placed round the head (the far ear later, quieter and duller, as a head
  * does it), and into the echo if this burst leaves one. */
+static JUNGLE_AUDIO_CODE void candy_note(void)      /* the last hit's character, for FREEZE */
+{
+    if (!last_played || loop_on) return;
+    last_played->kind = hit_kind, last_played->ckind = candy_kind, last_played->hot = candy_hot;
+    last_played->where = (int16_t)pos_to;
+}
+
 static JUNGLE_AUDIO_CODE void candy_render(int32_t *l, int32_t *r)
 {
     int32_t x = 0;
@@ -1359,6 +1420,237 @@ static JUNGLE_AUDIO_CODE int32_t kick_render(int32_t *held)
     return x;
 }
 
+
+/* ---- DRUMS: 16 steps to a bar; bit 0 is the first 16th ---- */
+#define S(a) (1U << (a))
+struct groove { uint16_t kick, snare, hat, open; };
+static const struct groove grooves[3][8] = {
+  { /* JUNGLE: syncopated kicks, snare on 2 and 4 with ghosts after */
+    {S(0)|S(10), S(4)|S(12), 0x5555, 0}, {S(0)|S(2)|S(10), S(4)|S(12), 0x5555, S(14)},
+    {S(0)|S(10)|S(11), S(4)|S(7)|S(12), 0x5555, 0}, {S(0)|S(2)|S(10)|S(11), S(4)|S(7)|S(9)|S(12), 0x5555, 0},
+    {S(0)|S(8)|S(10), S(4)|S(7)|S(12)|S(15), 0x7777, 0}, {S(0)|S(3)|S(10), S(4)|S(9)|S(12)|S(14), 0x5555, S(6)},
+    {S(0)|S(2)|S(8)|S(11), S(4)|S(7)|S(9)|S(14), 0xFFFF, 0}, {S(0)|S(1)|S(6)|S(10)|S(11), S(4)|S(7)|S(9)|S(12)|S(13)|S(15), 0xFFFF, S(2)} },
+  { /* DnB: the two-step, and its relations */
+    {S(0)|S(10), S(4)|S(12), 0x1111, 0}, {S(0)|S(10), S(4)|S(12), 0x5555, 0},
+    {S(0)|S(10), S(4)|S(12), 0x1111, S(2)|S(6)|S(10)|S(14)}, {S(0)|S(9)|S(10), S(4)|S(12), 0x5555, S(14)},
+    {S(0)|S(7)|S(10), S(4)|S(12), 0x7575, 0}, {S(0)|S(3)|S(10), S(4)|S(12)|S(15), 0x5555, S(8)},
+    {S(0)|S(6)|S(9)|S(10), S(4)|S(12), 0xDDDD, 0}, {S(0)|S(2)|S(7)|S(10)|S(13), S(4)|S(12)|S(15), 0xFFFF, S(6)} },
+  { /* UKG: 2-step and 4x4, swung */
+    {S(0)|S(10), S(4)|S(12), S(2)|S(6)|S(10)|S(14), 0}, {S(0)|S(10), S(4)|S(12), 0x4444, S(2)|S(10)},
+    {S(0)|S(7)|S(10), S(4)|S(12), S(2)|S(3)|S(6)|S(11)|S(14), 0}, {S(0)|S(3)|S(10), S(4)|S(12), S(2)|S(6)|S(9)|S(14), S(10)},
+    {S(0)|S(9), S(4)|S(12)|S(15), 0x6666, 0}, {S(0)|S(4)|S(8)|S(12), S(4)|S(12), 0, S(2)|S(6)|S(10)|S(14)},
+    {S(0)|S(7)|S(10)|S(11), S(4)|S(12), 0xEEEE, S(6)}, {S(0)|S(3)|S(11), S(4)|S(9)|S(12), 0x6E6E, S(2)|S(14)} },
+};
+
+static JUNGLE_AUDIO_CODE void drum_snare(unsigned style, int ghost)
+{
+    ds_env = ghost ? 9000 : 26000;
+    ds_phase = 0;
+    if (!bank_n) return;
+    /* the crack is the first break's own snare, pitched for the style */
+    const uint8_t *kept = candy_data;
+    uint32_t kept_frames = candy_frames;
+    candy_data = bank[0].data;
+    candy_frames = bank[0].frames;
+    static const int8_t tune[3] = {0, 3, 7};
+    to_candy = 1;
+    into_snare = 1;
+    trigger(bank[0].shots[1], tune[style], ghost ? FULL / 3 : FULL, JUNGLE_TICKS + JUNGLE_TICKS / 2U, FULL, 0);
+    into_snare = 0;
+    to_candy = 0;
+    candy_data = kept;
+    candy_frames = kept_frames;
+}
+
+static JUNGLE_AUDIO_CODE void magic_new(void)          /* a new sound and figure, every four bars */
+{
+    static const uint8_t figures[8] = {3, 4, 5, 5, 6, 7, 3, 5};
+    unsigned k = figures[rnd_below(8)], turn = rnd_below(16);
+    magic_rhythm = 0;
+    for (unsigned i = 0; i < 16U; ++i)
+        if ((i * k) % 16U < k) magic_rhythm |= (uint16_t)(1U << ((i + turn) & 15U));
+    static const uint8_t scale[8] = {0, 3, 5, 7, 10, 12, 15, 19};
+    for (unsigned i = 0; i < 4U; ++i) magic_note[i] = scale[rnd_below(8)];
+    magic_ratio = (uint8_t)rnd_below(5);
+    magic_index = 300 + (int32_t)rnd_below(1500);
+    magic_decay = (uint8_t)(8U + rnd_below(3));
+    magic_pan = rnd() & 1U ? 200 : -200;
+}
+
+static JUNGLE_AUDIO_CODE void magic_hit(unsigned note, int accent)
+{
+    /* semitones up from A: one octave of increments */
+    static const uint32_t semi[12] = {21426000, 22700000, 24050000, 25480000, 26995000, 28600000,
+                                      30301000, 32103000, 34012000, 36034000, 38177000, 40447000};
+    static const uint16_t ratio[5] = {256, 362, 512, 693, 896};          /* mod to carrier, Q8 */
+    unsigned n = magic_next++ & 1U, up = note / 12U;
+    mg[n].inc = semi[note % 12U] << up;                                  /* from 220 Hz */
+    mg[n].minc = (mg[n].inc >> 8) * ratio[magic_ratio];
+    mg[n].phase = mg[n].mod = 0;
+    mg[n].env = accent ? 30000 : 17000;
+    mg[n].index = magic_index + magic_drift;
+    mg[n].shift = magic_decay;
+    magic_pan = -magic_pan;
+    struct played *e = log_new();
+    if (e) {
+        e->type = 1, e->slice = (uint8_t)note, e->set = (uint8_t)accent, e->kind = magic_ratio;
+        e->level = mg[n].index, e->ckind = magic_decay;
+    }
+}
+
+static inline int32_t para_sine(uint32_t phase)
+{
+    int32_t t = (int32_t)phase >> 16, a = t < 0 ? -t : t;
+    return (t * (32768 - a)) >> 13;
+}
+
+/* on every tick: the grid, UKG's swing, MAGIC's figure */
+static JUNGLE_AUDIO_CODE void drums_tick(void)
+{
+    uint32_t in_bar = bar_tick % (16U * JUNGLE_TICKS);
+    if (!in_bar) {                               /* changes land on the bar */
+        drum_style = ctl_style;
+        drum_pattern = ctl_pattern;
+        if (!(magic_bar & 3U) && !loop_on) magic_new();
+        ++magic_bar;
+        magic_drift = 0;
+    }
+    unsigned step = in_bar / JUNGLE_TICKS, off = in_bar % JUNGLE_TICKS;
+    unsigned swing = drum_style == 2U && (step & 1U) ? JUNGLE_TICKS / 4U : 0U;
+    if (drum_style < 3U && drum_pattern && off == swing) {
+        const struct groove *g = &grooves[drum_style][drum_pattern - 1U];
+        unsigned bit = 1U << step;
+        if ((g->kick & bit) && ctl_kick) kick_hit();   /* K4 is the kit's kick: off, up to gabber */
+        if (g->snare & bit) drum_snare(drum_style, step != 4U && step != 12U);
+        if (g->hat & bit) { hat_env = step & 2U ? 11000 : 7000; hat_shift = 8; }
+        if (g->open & bit) { hat_env = 10000; hat_shift = 11; }
+    }
+    if (ctl_magic && !off && !loop_on) {
+        int hit = magic_rhythm >> step & 1U;
+        int extra = ctl_magic > 80U && (magic_bar & 3U) == 0U && step >= 12U;      /* the fourth bar turns */
+        if (hit || extra || (ctl_magic > 50U && (step & 3U) == 2U && rnd() < ctl_magic * 120U)) {
+            magic_drift += 90;                                                     /* brighter through the bar */
+            magic_hit(magic_note[(step >> 2) & 3U] + (extra ? 12U : 0U), hit && !(step & 3U));
+        }
+    }
+}
+
+static JUNGLE_AUDIO_CODE int32_t drums_render(void)
+{
+    int32_t x = 0;
+    if (dk_env > 30) {
+        uint32_t floor = 52U * 97392U;
+        dk_phase += dk_inc;
+        if (dk_inc > floor) dk_inc -= (dk_inc - floor) >> 9;
+        x += para_sine(dk_phase) * dk_env >> 15;
+        dk_env -= (dk_env >> 11) + 1;
+    }
+    hat_noise = hat_noise * 1664525U + 1013904223U;
+    int32_t white = (int32_t)(hat_noise >> 17) - 16384;
+    hat_hp = (white - hat_last) >> 1;            /* only the top of the noise */
+    hat_last = white;
+    if (hat_env > 20) {
+        x += hat_hp * hat_env >> 14;
+        hat_env -= (hat_env >> hat_shift) + 1;
+    }
+    if (ds_env > 20) {
+        ds_phase += 190U * 97392U;
+        x += ((para_sine(ds_phase) >> 1) + (white >> 2)) * ds_env >> 15;
+        ds_env -= (ds_env >> 9) + 1;
+    }
+    for (unsigned k = 0; k < 2; ++k)
+        if (snare_voices[k].active) x += render_voice(&snare_voices[k]) >> 1;
+    return x;
+}
+
+/* MAGIC: two FM voices, squeezed and curved like CANDY, thrown from side to side round the head */
+static JUNGLE_AUDIO_CODE void magic_render(int32_t *l, int32_t *r)
+{
+    int32_t x = 0;
+    for (unsigned n = 0; n < 2; ++n) {
+        if (mg[n].env < 24) continue;
+        mg[n].phase += mg[n].inc;
+        mg[n].mod += mg[n].minc;
+        int32_t m = para_sine(mg[n].mod);
+        uint32_t bend = (uint32_t)((m * mg[n].index) >> 8) << 15;
+        x += para_sine(mg[n].phase + bend) * mg[n].env >> 16;
+        if (!(ear_at & 63U)) mg[n].index -= mg[n].index >> 4;      /* a bright front that mellows */
+        mg[n].env -= (mg[n].env >> mg[n].shift) + 1;
+        if (mg[n].env > 24000) x += hat_hp >> 3;                   /* the tick at the front */
+    }
+    x = ott_run(&ott_magic, x, 100, tilt_candy);
+    {
+        int32_t t = x * 3 / 2;
+        t = t > 60000 ? 60000 : t < -60000 ? -60000 : t;
+        x = t * 1024 / ((32768 + (t < 0 ? -t : t)) >> 5);
+    }
+    x = x * 5 / 2;                                /* forward, its peaks held */
+    x = x > 18000 ? 18000 + (x - 18000) / 6 : x < -18000 ? -18000 + (x + 18000) / 6 : x;
+    if (ctl_magic < 24U) x = x * (int32_t)ctl_magic / 24;
+    x = x * (int32_t)ctl_lvl_magic / 100;
+    int32_t p = magic_pan < 0 ? -magic_pan : magic_pan, far = x * (256 - (p * 150 >> 8)) >> 8;
+    uint32_t w = spark_at & (SPARK_RING - 1), late = (uint32_t)(p * 30 >> 8);
+    magic_l[(w + (magic_pan > 0 ? late : 0U)) & (SPARK_RING - 1)] += magic_pan > 0 ? far : x;
+    magic_r[(w + (magic_pan < 0 ? late : 0U)) & (SPARK_RING - 1)] += magic_pan < 0 ? far : x;
+    *l = magic_l[w];
+    *r = magic_r[w];
+    magic_l[w] = magic_r[w] = 0;
+}
+
+/* FILL: a new figure each beat, all on the grid: a 16th run, a 32nd trill, flams, or a shuffle */
+static JUNGLE_AUDIO_CODE void fill_tick(uint32_t t)
+{
+    unsigned at = bar_tick % BEAT_TICKS, eighth = bar_tick % (2U * JUNGLE_TICKS);
+    unsigned kick = steps[0].slice, snare = steps[4].slice;
+    if (!t || !at) fill_kind = (uint8_t)rnd_below(4);
+    mashing = mash_now;
+    switch (fill_kind) {
+    case 0:
+        if (!(at % JUNGLE_TICKS))
+            trigger(!at || rnd() < 16384U ? kick : snare, 0, FULL, JUNGLE_TICKS, FULL, 0);
+        break;
+    case 1:
+        if (!(at % (JUNGLE_TICKS / 2U)))
+            trigger(snare, 0, FULL / 3 + (int32_t)(at * (FULL * 2 / 3) / BEAT_TICKS), JUNGLE_TICKS / 2U, FULL, 0);
+        break;
+    case 2:                                    /* a soft grace note just ahead of the 8th */
+        if (eighth == 2U * JUNGLE_TICKS - 12U) trigger(snare, 0, FULL / 3, 12U, FULL, 0);
+        else if (!eighth) trigger(snare, 0, FULL, 2U * JUNGLE_TICKS, FULL, 0);
+        break;
+    default:                                   /* swung: long, short */
+        if (!eighth) trigger(snare, 0, FULL, 64U, FULL, 0);
+        else if (eighth == 64U) trigger(kick, 0, FULL * 2 / 3, 32U, FULL, 0);
+        break;
+    }
+    mashing = 0;
+}
+
+static JUNGLE_AUDIO_CODE void loop_tick(void)
+{
+    unsigned s = bar_tick / 16U, off = bar_tick % 16U;
+    if (s >= LOG_SLOTS) return;
+    for (unsigned i = 0; i < played_n[s]; ++i) {
+        const struct played *e = &played[s][i];
+        if (e->off != off) continue;
+        if (e->type == 1U) {
+            magic_ratio = e->kind, magic_decay = e->ckind, magic_index = e->level - magic_drift;
+            magic_hit(e->slice, e->set);
+            continue;
+        }
+        const uint8_t *kept = candy_data;
+        uint32_t kept_frames = candy_frames;
+        candy_data = e->data, candy_frames = e->frames;
+        to_candy = e->set, mashing = !e->set;
+        trigger(e->slice, e->pitch, e->level, e->gate, e->tone, e->stretch);
+        if (e->set) {
+            hit_kind = e->kind, candy_kind = e->ckind, candy_hot = e->hot, pos_to = e->where;
+            hit_age = 0, hit_phase = 0, hit_step = 0x09000000U, hit_loop = 400U;
+        }
+        to_candy = 0, mashing = 0;
+        candy_data = kept, candy_frames = kept_frames;
+    }
+}
+
 static JUNGLE_AUDIO_CODE void on_tick(void)
 {
     if (pend_on && real_u % REAL_BAR == 0) {   /* the clock's next bar: the time waiting comes in, and the pattern
@@ -1381,6 +1673,8 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
         struct voice *v = &voices[i];
         if (v->active && v->gate && --v->gate == 0) v->releasing = 1;
     }
+    for (unsigned i = 0; i < 2; ++i)
+        if (snare_voices[i].active && snare_voices[i].gate && --snare_voices[i].gate == 0) snare_voices[i].releasing = 1;
     for (unsigned i = 0; i < 2; ++i) {
         struct voice *v = &candy_voices[i];
         if (v->active && v->gate && --v->gate == 0) v->releasing = 1;
@@ -1426,7 +1720,17 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
     stretch_all = roll_now && rolls[roll_now - 1U].kind == STRETCH_ALL;
     if (!(bar_tick % SHOT_TICKS)) {
         if (solo_now && !ctl_solo) candy_left = 0;
-        mute_now = ctl_mute;
+        {
+            unsigned was = mute_now;
+            mute_now = ctl_mute || (loop_on && (played_keys[bar_tick / 16U % LOG_SLOTS] & 1U));
+            if (mute_now && !was)
+                for (unsigned i = 0; i < 2; ++i)
+                    if (voices[i].active) voices[i].releasing = 1;
+            if (was && !mute_now && !steps[bar_tick / JUNGLE_TICKS].active) {   /* mid-hit: pick it up here */
+                unsigned at = bar_tick / JUNGLE_TICKS;
+                trigger((at >> 1) % JUNGLE_SLICES, 0, FULL, 2U * JUNGLE_TICKS, FULL, 0);
+            }
+        }
         solo_now = ctl_solo;
         mash_now = ctl_mash;
         if (mash_now && !solo_now) candy_left = 0;
@@ -1438,7 +1742,9 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
             candy_left = 0;
         }
         trip_now = ctl_trip;
-        dub_send = ctl_dub;
+        if (ctl_fill && !fill_now) fill_t = 0, candy_left = 0;
+        fill_now = ctl_fill;
+        dub_send = ctl_dub || (loop_on && (played_keys[bar_tick / 16U % LOG_SLOTS] & 2U));
         if (dub_send) {
             unsigned sx = (unsigned)JUNGLE_RATE * 150U / (ctl_eff ? (unsigned)ctl_eff : 1600U);
             unsigned want = sx * 6U;                     /* a dotted quarter; a slow tempo: a quarter */
@@ -1447,6 +1753,20 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
         }
     }
     if (shot_hold) --shot_hold;
+    {
+        unsigned s = bar_tick / 16U;
+        jungle_log_tick = bar_tick;
+        if (ctl_loop && !loop_on) candy_left = 0;
+        loop_on = ctl_loop;
+        if (s < LOG_SLOTS) {
+            if (!loop_on) {
+                if (!(bar_tick % 16U)) played_n[s] = 0;
+                played_keys[s] = (uint8_t)((ctl_mute != 0) | (ctl_dub != 0) << 1 | jungle_instant_active() << 2);
+            }
+            loop_instant = loop_on ? (uint8_t)(played_keys[s] >> 2) : 0U;
+        }
+    }
+    drums_tick();
     {
         uint32_t in_bar = bar_tick % (16U * JUNGLE_TICKS);
         if (!(bar_tick % SHOT_TICKS)) {
@@ -1457,8 +1777,8 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
         uint32_t t = hp_now ? (in_bar - hp_from + 1U) * 256U / (16U * JUNGLE_TICKS - hp_from) : 0U;
         hp_to = hp_now ? (int32_t)(200U + ((t * t) >> 8) * 45U) : 0;   /* to some 3 kHz */
     }
-    if (ctl_kick && !(bar_tick % BEAT_TICKS)) kick_hit();
-    if (offset == 0 && ctl_candy && !roll_now && !snap_total && !solo_now && !mash_now && !trip_now) {
+    if (ctl_kick && !(drum_style < 3U && drum_pattern) && !(bar_tick % BEAT_TICKS)) kick_hit();
+    if (offset == 0 && ctl_candy && !loop_on && !roll_now && !snap_total && !solo_now && !mash_now && !trip_now) {
         unsigned sixteenth = (unsigned)JUNGLE_RATE * 150U / (ctl_eff ? (unsigned)ctl_eff : 1600U);
         unsigned steps = sixteenth * 2U <= SNAP_SIZE ? 2U : 1U;
         if ((step & 15U) == 16U - steps && !candy_left && snap_len >= sixteenth * steps &&
@@ -1470,11 +1790,17 @@ static JUNGLE_AUDIO_CODE void on_tick(void)
         }
     }
     if (roll_now) snap_out = snap_total = 0;
-    if (offset == 0 && !candy_left && !snap_total && !trip_now && ((ctl_candy && !mash_now) || solo_now)) candy_start(step);
+    if (offset == 0 && !candy_left && !snap_total && !trip_now && !loop_on && !fill_now && ((ctl_candy && !mash_now) || solo_now)) candy_start(step);
     if (offset == 0) view_candy = candy_left ? view_candy | 1U << step : view_candy & ~(1U << step);
     if (roll_now) candy_left = 0;              /* a held roll or a fill wins */
     if (roll_now || (seq_fire && s->active)) trip_left = 0;   /* a roll or a new hit ends the triplet */
-    if (roll_now == 7U) {               /* ODD TIME: the loop cut to 7/8 while held */
+    if (fill_now && !roll_now) {               /* GLO: FILL */
+        fill_tick(fill_t++);
+        trip_left = 0;
+    } else if (loop_on && !roll_now) {
+        loop_tick();
+        trip_left = 0;
+    } else if (roll_now == 7U) {               /* ODD TIME: the loop cut to 7/8 while held */
         if (offset == 0) {
             const struct jungle_step *o = &steps[odd_at];
             mashing = mash_now;
@@ -1660,7 +1986,9 @@ JUNGLE_AUDIO_CODE void jungle_render(int32_t *out, unsigned frames, uint32_t now
         for (unsigned i = 0; i < 2; ++i) if (voices[i].active) voices[i].releasing = 1;
         for (unsigned i = 0; i < 2; ++i) if (candy_voices[i].active) candy_voices[i].releasing = 1;
         candy_left = candy_rest = 0;
-        hp_now = 0;
+        hp_now = fill_now = 0;
+        dk_env = ds_env = hat_env = mg[0].env = mg[1].env = 0;
+        magic_bar = 0;
         mute_now = solo_now = mash_now = trip_now = shot_hold = dub_send = 0;
         view_candy = 0;
         snap_len = snap_in = snap_out = snap_total = 0;
@@ -1904,9 +2232,13 @@ JUNGLE_AUDIO_CODE void jungle_render(int32_t *out, unsigned frames, uint32_t now
                     *part[c] -= hp_state[c][p] >> 8;
                 }
         }
+        int32_t ml, mr, drums = drums_render() * 3 / 4;
+        magic_render(&ml, &mr);
+        cl += ml;
+        cr += mr;
         if (i < STEM_MAX) {
-            stem_break[2 * i] = mix + echo_wl;
-            stem_break[2 * i + 1] = mix + echo_wr;
+            stem_break[2 * i] = mix + echo_wl + drums;
+            stem_break[2 * i + 1] = mix + echo_wr + drums;
             stem_kick[i] = kick;
             stem_candy[2 * i] = cl;
             stem_candy[2 * i + 1] = cr;
@@ -1921,8 +2253,8 @@ JUNGLE_AUDIO_CODE void jungle_render(int32_t *out, unsigned frames, uint32_t now
             echo_wl = echo_wl * g >> 8;
             echo_wr = echo_wr * g >> 8;
         }
-        out[2 * i] += ceiling(mix + cl + echo_wl + kick) << 7;
-        out[2 * i + 1] += ceiling(mix + cr + echo_wr + kick) << 7;
+        out[2 * i] += ceiling(mix + cl + echo_wl + kick + drums) << 7;
+        out[2 * i + 1] += ceiling(mix + cr + echo_wr + kick + drums) << 7;
 #ifdef JUNGLE_TRACE
         ++jungle_host_frame;
 #endif

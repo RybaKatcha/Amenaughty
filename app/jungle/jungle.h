@@ -185,7 +185,12 @@ void jungle_limiter(unsigned amount);
 /* Held keys, both acting on the next 8th: the break cut out, and CANDY without a gap. */
 void jungle_break_mute(int on);
 void jungle_candy_solo(int on);
-void jungle_riser(int on);                      /* held: a high-pass climbing to the next bar */
+void jungle_fill(int on);                       /* held: fills, trills, flams, shuffles */
+void jungle_loop(int on);                       /* FREEZE: the last two bars' hits and keys, over and over */
+unsigned jungle_loop_instant(void);             /* the instant effects the loop had here */
+/* DRUMS: style 0 Jungle, 1 DnB, 2 UKG; pattern 1..8 (0: off). MAGIC 0..127 and its level (100 as it is). */
+void jungle_drums(unsigned style, unsigned pattern, unsigned magic);
+void jungle_magic_level(unsigned v);                      /* held: a high-pass climbing to the next bar */
 void jungle_levels(unsigned brk, unsigned candy);   /* the mixer: 0..127, 100 as it is */
 const int32_t *jungle_stem_kick(void);          /* the block's kick, mono */
 void jungle_mash(int on);                       /* held: the breaks mashed up */
