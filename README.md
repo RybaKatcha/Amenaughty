@@ -17,13 +17,13 @@ The most difficult part of using Amenaughty should be choosing your breaks wisel
 | **K1 Variation** | Fills, swaps and flips in the pattern |
 | **K2 Warp** | Stretches some hits, now and then an octave down |
 | **K3 Candy** | Ear candy: bursts of mangled hits in place of the break. Higher is busier and faster |
-| **K4 Kick** | A kick on every beat that pumps the rest. Off at zero, harder and more distorted higher up |
+| **K4 Kick** | A pumping kick on every beat, harder and more distorted higher up. With SEQ drums on, it sets the drum kit's kick |
 | **ALGORITHM** | Choose the break |
 | **PRESETS** | Step through your saved presets |
 | **SELECT** | Tempo (hold **SEL** for fine steps) |
 | **SEL + ALGORITHM** | Pitch the break down |
 | **OCT− / OCT+** | Half time / double time, without changing pitch |
-| **REC** | Freeze the current pattern |
+| **REC** | Freeze: repeat the last two bars, including Candy, Magic and your key presses |
 | **HOME** | Back to the home screen; press again to reset Variation, Warp, Candy and Kick |
 
 ## White keys
@@ -41,7 +41,7 @@ In order from the left.
 | **OP5** (hold) | Candy solo |
 | **OP6** (hold) | Lo-fi max |
 | **PIT** (hold) | Feedback |
-| **GLO** (hold) | Riser: a high-pass climbing to the next bar |
+| **GLO** (hold) | Fill: fills, trills, flams and shuffles |
 | **MONO** (hold) | Mash: a mix of all your breaks |
 | **POLY** (hold) | Dub echo |
 | **Last black key** (hold) | Mute the break, once the current hit has played |
@@ -49,8 +49,9 @@ In order from the left.
 ## Buttons
 
 - **ARP:** Autofill, automatic fills.
-- **LFO:** Mixer. K1 break, K2 Candy, K3 kick, K4 DJ filter on the break (left low-pass, right high-pass).
-- **SEL** (tap repeatedly): tap tempo.
+- **LFO:** Mixer. K1 break, K2 kick, K3 Candy, K4 Magic.
+- **SEQ:** Drums. K1 Jungle, K2 DnB, K3 UKG (eight patterns each, one style at a time), K4 **Magic**, a percussion generator. Changes land on the next bar.
+- **SEL** (tap repeatedly): tap tempo. It flashes with the beat.
 
 ## Presets
 
@@ -66,7 +67,7 @@ Press **SAVE** to open the list. A preset keeps the break and your sound setting
 
 ## Effects pages
 
-- **FX:** K1 Saturate, K2 Compress, K4 Transient (sharper hits and a little sub boom).
+- **FX:** K1 Saturate, K2 Compress, K3 DJ filter, K4 Transient (sharper hits and a little sub boom).
 - **ENV:** four-band EQ.
 - **EDIT:** tap for MIDI and Bluetooth connections; hold to see processor use.
 
